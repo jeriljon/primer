@@ -1,4 +1,10 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import {
+  createJournalEntry,
+  fetchChronicleSummary,
+  fetchEntries,
+  toggleEntryCompleted,
+} from "../../../api/chronicleApi.js";
 import { summarizeCategoryEntries } from "../../../chronicle/summarizeChronicle.js";
 import {
   DEFAULT_IMPORTANCE,
@@ -21,15 +27,44 @@ export function useChronicleWorkbench(
 ) {
   const [entries, setEntries] = useState<readonly JournalEntry[]>(initialEntries);
   const [selectedCategory, setSelectedCategory] =
-    useState<JournalCategory>("diary");
+    useState<JournalCategory>("scripture");
+  const [backendSummary, setBackendSummary] = useState<ChronicleSummary | null>(
+    null
+  );
+  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const refreshAll = useCallback(async (category: JournalCategory) => {
+    setIsLoading(true);
+    setLoadError(null);
+    try {
+      const [allEntries, summaryData] = await Promise.all([
+        fetchEntries(),
+        fetchChronicleSummary(category),
+      ]);
+      setEntries(allEntries);
+      setBackendSummary(summaryData);
+    } catch (err) {
+      setLoadError(
+        err instanceof Error
+          ? err.message
+          : "Unable to connect to FastAPI backend."
+      );
+    } finally {
+      setIsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAll(selectedCategory);
+  }, [refreshAll, selectedCategory]);
 
   const visibleEntries = entries.filter(
     (entry) => entry.category === selectedCategory
   );
-  const summary: ChronicleSummary = summarizeCategoryEntries(
-    selectedCategory,
-    entries
-  );
+
+  const summary: ChronicleSummary =
+    backendSummary ?? summarizeCategoryEntries(selectedCategory, entries);
 
   const addEntry = useCallback(
     async (
@@ -41,33 +76,49 @@ export function useChronicleWorkbench(
         return { ok: false, error: "Title and journal content are required." };
       }
 
-      const newEntry: JournalEntry = {
-        id: crypto.randomUUID(),
-        entry_date: input.entryDate || new Date().toISOString().slice(0, 10),
-        category: input.category,
-        title: cleanTitle,
-        content: cleanContent,
-        importance: input.importance || DEFAULT_IMPORTANCE,
-        is_completed: false,
-        created_at: new Date().toISOString(),
-      };
+      try {
+        const created = await createJournalEntry({
+          entry_date: input.entryDate || new Date().toISOString().slice(0, 10),
+          category: input.category,
+          title: cleanTitle,
+          content: cleanContent,
+          importance: input.importance || DEFAULT_IMPORTANCE,
+          is_completed: false,
+        });
 
-      setEntries((prev) => [newEntry, ...prev]);
-      setSelectedCategory(input.category);
-      return { ok: true };
+        setSelectedCategory(input.category);
+        setEntries((prev) => [created, ...prev.filter((e) => e.id !== created.id)]);
+        const updatedSummary = await fetchChronicleSummary(input.category);
+        setBackendSummary(updatedSummary);
+        return { ok: true };
+      } catch (err) {
+        return {
+          ok: false,
+          error:
+            err instanceof Error ? err.message : "Failed to save journal entry.",
+        };
+      }
     },
     []
   );
 
-  const toggleTodo = useCallback(async (entryId: string) => {
-    setEntries((prev) =>
-      prev.map((item) =>
-        item.id === entryId
-          ? { ...item, is_completed: !item.is_completed }
-          : item
-      )
-    );
-  }, []);
+  const toggleTodo = useCallback(
+    async (entryId: string) => {
+      try {
+        const updated = await toggleEntryCompleted(entryId);
+        setEntries((prev) =>
+          prev.map((item) => (item.id === entryId ? updated : item))
+        );
+        const updatedSummary = await fetchChronicleSummary(selectedCategory);
+        setBackendSummary(updatedSummary);
+      } catch (err) {
+        setLoadError(
+          err instanceof Error ? err.message : "Failed to toggle to-do item."
+        );
+      }
+    },
+    [selectedCategory]
+  );
 
   return {
     entries,
@@ -75,6 +126,8 @@ export function useChronicleWorkbench(
     selectedCategory,
     setSelectedCategory,
     summary,
+    isLoading,
+    loadError,
     addEntry,
     toggleTodo,
   };
